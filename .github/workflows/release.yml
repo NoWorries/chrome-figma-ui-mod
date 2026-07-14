@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Resolve version
+        id: version
+        run: echo "version=$(node -p "require('./manifest.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Verify tag matches manifest
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match manifest version v${VERSION}" >&2
+            exit 1
+          fi
+
+      - name: Decide whether to release
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          should_release=true
+
+          # For plain pushes to main, only release when the manifest version changed.
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            prev="$(git show HEAD^:manifest.json 2>/dev/null | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{process.stdout.write(JSON.parse(s).version||'')}catch{process.stdout.write('')}})" || true)"
+            echo "Previous version: '${prev}', current version: '${VERSION}'"
+            if [ "${prev}" = "${VERSION}" ]; then
+              echo "manifest.json version unchanged; skipping release."
+              should_release=false
+            fi
+          fi
+
+          # Never double-release: skip if a release for this version already exists.
+          if [ "${should_release}" = "true" ] && gh release view "v${VERSION}" >/dev/null 2>&1; then
+            echo "Release v${VERSION} already exists; skipping."
+            should_release=false
+          fi
+
+          echo "should_release=${should_release}" >> "$GITHUB_OUTPUT"
+
+      - name: Package extension
+        if: steps.guard.outputs.should_release == 'true'
+        run: npm run package
+
+      - name: Extract release notes
+        if: steps.guard.outputs.should_release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/extract-release-notes.mjs "${VERSION}" > release-notes.md
+
+      - name: Create GitHub Release
+        if: steps.guard.outputs.should_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "v${VERSION}" \
+            --title "Figma Analytics Export v${VERSION}" \
+            --notes-file release-notes.md \
+            "dist/v${VERSION}/figma-analytics-export-v${VERSION}.zip" \
+            "dist/v${VERSION}/chrome-web-store-listing.md"
