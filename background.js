@@ -1,499 +1,338 @@
-// Copyright 2017 The Chromium Authors. All rights reserved.
-// Use of this source code is governed by a BSD-style license that can be
-// found in the LICENSE file.
-"use strict";
+// Service worker: side panel + detector lifecycle
 
-function executeScriptBasedOnModals() {
-  var exportData = false;
-  var exportTab = "";
+importScripts('shared/figma-url.js');
 
-  if (
-    document.querySelector('[class*="dsa_file_view_modal--container--"]') ||
-    document.querySelector('[class*="org_view_modal--container--"]')
-  ) {
-    console.log("------");
-    console.log("✅ Library Analytics: Open");
+const injectedTabs = new Set();
+let activePanelPort = null;
 
-    var exportData = true;
+async function syncSidePanelForTab(tabId, url) {
+  if (!tabId || !url) return;
 
-    if (document.querySelector('[class*="org_view_modal--container--"]')) {
-      console.log("Modal: Org wrapper");
-      var modalTypeOrg = true;
+  const isFigma = isFigmaUrl(url);
+  try {
+    if (isFigma) {
+      await chrome.action.setPopup({ tabId, popup: '' });
+      await chrome.sidePanel.setOptions({
+        tabId,
+        path: 'popup.html',
+        enabled: true,
+      });
     } else {
-      console.log("Modal: DSA wrapper");
-      var modalTypeOrg = false;
+      await chrome.action.setPopup({ tabId, popup: 'unsupported.html' });
+      await chrome.sidePanel.setOptions({
+        tabId,
+        enabled: false,
+      });
+    }
+  } catch (_) {
+    /* restricted pages (chrome://, etc.) may reject setPopup */
+  }
+}
+
+chrome.action.onClicked.addListener((tab) => {
+  if (!tab?.id || !isFigmaUrl(tab.url)) return;
+  chrome.sidePanel.open({ tabId: tab.id });
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (!tab.url) return;
+  await syncSidePanelForTab(tabId, tab.url);
+});
+
+async function injectDetector(tabId) {
+  if (!tabId || injectedTabs.has(tabId)) return;
+
+  try {
+    const [{ result: alreadyLoaded } = {}] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => Boolean(window.__figmaAnalyticsDetectorLoaded),
+    });
+    if (alreadyLoaded) {
+      injectedTabs.add(tabId);
+      return;
     }
 
-    if (
-      document.querySelector('[class*="dsa_file_view_overview--fileViewDSA--"]')
-    ) {
-      console.log("❌ Visible: Overview");
-      alert("ℹ️ Switch to the Analytics tab to export data.");
-    } else if (
-      modalTypeOrg &&
-      document.querySelector(
-        '[class*="overview_stats_view--componentDescriptionAndImage--"]'
-      )
-    ) {
-      console.log("✅ Visible: Org Component detail");
-      var exportTab = "Component Detail";
-    } else if (
-      document.querySelector('[class*="dsa_file_view_v2--slidingPaneLeft--"]')
-    ) {
-      console.log("✅ Visible: Component detail");
-      var exportTab = "Component Detail";
-    } else if (
-      modalTypeOrg &&
-      document.querySelector(
-        '[class*="dsa_library_view--slidingPaneContainer--"]'
-      )
-    ) {
-      console.log("✅ Visible: All org components");
-      var exportTab = "Component List";
-    } else if (
-      document.querySelector(
-        '[class*="dsa_file_view_v2--slidingPaneContainer--"]'
-      )
-    ) {
-      console.log("✅ Visible: All components");
-      var exportTab = "Component List";
-    } else {
-      console.log("❌ Can't determine current tab");
-    }
-  } else {
-    alert("Library Analytics modal is not visible.");
-    console.log("❌ Library Analytics: Closed");
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['scraper.js', 'shared/export-format.js', 'content/detector.js'],
+    });
+    injectedTabs.add(tabId);
+  } catch (err) {
+    console.warn('[FigmaAnalyticsExport] inject failed:', err.message);
+  }
+}
+
+async function activateDetector(tabId) {
+  await injectDetector(tabId);
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        document.documentElement.dataset.figmaAnalyticsActivate = '1';
+        chrome.runtime.sendMessage({ type: 'ACTIVATE_DETECTOR' });
+      },
+    });
+  } catch (err) {
+    console.warn('[FigmaAnalyticsExport] activate failed:', err.message);
+  }
+}
+
+async function deactivateDetector(tabId) {
+  if (!tabId) return;
+  injectedTabs.delete(tabId);
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        document.documentElement.dataset.figmaAnalyticsActivate = '0';
+        chrome.runtime.sendMessage({ type: 'DEACTIVATE_DETECTOR' });
+      },
+    });
+  } catch (_) {
+    /* tab may be gone */
+  }
+}
+
+/** Page-context click — same as the DevTools console test that works on Figma React tabs. */
+async function clickAnalyticsTabMainWorld(tabId) {
+  if (!tabId) {
+    return { ok: false, error: 'No tab id.' };
   }
 
-  if (exportData && exportTab == "Component Detail") {
-    // Call the function for element1
-    // functionForElement1();
-    // alert("component page");
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    func: () => {
+      const tabLabel = (el) => {
+        const raw = (el?.innerText ?? el?.textContent ?? '').trim();
+        return (raw.split('\n').map((l) => l.trim()).filter(Boolean)[0] || raw).trim();
+      };
 
-    // Export Figma Component Analytics
-
-    console.log("Running: Component Detail export");
-
-    // Scrape content from the webpage
-    const containerDiv =
-      document.querySelector('div[data-testid="component-drilldown"]') ||
-      document.querySelector('div[data-testid="style-drilldown"]');
-    const rows = Array.from(
-      containerDiv.querySelectorAll('div[class*="table--row--"]')
-    );
-
-    // Extract table headings
-    const headerRow = containerDiv.querySelector(
-      'div[class*="library_item_view--headerRow--"], div[class*="library_modal_stats--headerRow--"]'
-    );
-    const headings = Array.from(
-      headerRow.querySelectorAll('div[class^="entity--sortableField--"]')
-    ).map((heading) => heading.textContent.trim());
-
-    // Extract data from each row
-    const data = rows.map((row) => {
-      const avatarColumn = row.querySelector(
-        'div[class*="library_item_view--oneComponentViewFileNameCol--"], div[class*="stats_table--fileNameColumn--"]'
-      );
-      const teamNameCol = row.querySelector(
-        'div[class*="library_item_view--oneComponentViewTeamCol--"]'
-      );
-      const componentName = avatarColumn.textContent.trim();
-      const teamName = teamNameCol.textContent.trim();
-      const statsColumns = Array.from(
-        row.querySelectorAll('div[class*="library_modal_stats--numCol"]')
-      ).map((column) => column.textContent.trim());
-      return [componentName, teamName, ...statsColumns];
-    });
-
-    // Get current date
-    const currentDate = new Date().toISOString().split("T")[0];
-
-    // Get the text from the div with the partial classname
-    let headerElement = "Undefined";
-    let text = ""; // Declare text outside the if block
-
-    if (modalTypeOrg) {
-      console.log("✅ Org view header");
-
-      // Select the span element that contains the text
-      let element = document.querySelector(
-        'span[class*="end_truncated_text--truncatedText--"]'
-      );
-
-      if (element) {
-        text = element.textContent; // Now text is accessible outside this block
-        console.log(text);
-
-        // Check if the text contains " • Default library for all files"
-        if (text.includes(" • Default library for all files")) {
-          // Remove the unwanted part
-          text = text.replace(" • Default library for all files", "");
-        }
-      } else {
-        console.error("Element not found");
-      }
-
-      // Set headerElement to the cleaned text
-      headerElement = text;
-    } else {
-      console.log("✅ DSA File view header");
-      let element = document.querySelector(
-        'h2[class*="dialog-common__title__"]'
-      );
-      headerElement = element ? element.textContent.trim() : "Undefined";
-    }
-
-    const headerTitle = headerElement ? headerElement : "Undefined";
-
-    // Get the component title
-    const componentTitle = document
-      .querySelector('div[class*="asset_file_view_header--name--"]')
-      .textContent.trim();
-
-    // Extract additional content
-    const description = document
-      .querySelector(
-        'div[class*="overview_stats_view--componentDescription--"]'
-      )
-      .textContent.trim();
-    const total = document
-      .querySelector('div[class*="overview_stats_view--stat--"]')
-      .textContent.trim();
-    const usedBy = document
-      .querySelectorAll('div[class*="overview_stats_view--stat--"]')[1]
-      .textContent.trim();
-    const usedIn = document
-      .querySelectorAll('div[class*="overview_stats_view--stat--"]')[2]
-      .textContent.trim();
-
-    // Prepend additional content to data
-    const prependedData = [
-      ["Library", headerTitle],
-      ["Date", currentDate],
-      ["Name", componentTitle],
-      ["Description", description],
-      ["Total", total],
-      ["Used by", usedBy],
-      ["Used in", usedIn],
-      [],
-    ];
-
-    // Combine prependedData with existing data
-    const combinedData = [...prependedData, ...data];
-
-    // Create CSV content
-    const csvComponentContent = `${combinedData
-      .map((row) =>
-        row.map((value) => `"${value.replace(/"/g, '""')}"`).join(",")
-      )
-      .join("\n")}`;
-
-    // Replace spaces and special characters with underscores
-    const cleanedHeaderTitle = headerTitle.replace(/[^a-zA-Z0-9]/g, "_");
-    const cleanedComponentTitle = componentTitle.replace(/[^a-zA-Z0-9]/g, "_");
-
-    // Generate the filename with today's date and the cleaned header title
-    const fileNameDetail = `Figma-Component-Analytics_-_${cleanedHeaderTitle}_-_${cleanedComponentTitle}_-_${currentDate}.csv`;
-
-    // Create a Blob object to download the CSV file
-    const blob = new Blob([csvComponentContent], {
-      type: "text/csv;charset=utf-8;",
-    });
-
-    // Create a temporary link element to initiate the download
-    const link = document.createElement("a");
-    if (link.download !== undefined) {
-      const url = URL.createObjectURL(blob);
-      link.setAttribute("href", url);
-      link.setAttribute("download", fileNameDetail);
-      link.style.visibility = "hidden";
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      console.log("📄 Exporting: " + fileNameDetail + "");
-    }
-  } else if (exportData && exportTab == "Component List") {
-    // Export Figma Library Analytics
-    console.log("Running: Component List export");
-
-    // Error if there are no results in table
-    if (
-      document.querySelectorAll('div[class*="stats_table--row--"]').length === 0
-    ) {
-      alert("No results found!");
-    } else {
-      // Scrape content from the webpage
-      const containerDiv = document.querySelector(
-        'div[class*="library_item_stats_by_asset--"]'
-      );
-      const rows = Array.from(
-        containerDiv.querySelectorAll('div[class*="stats_table--row--"]')
-      );
-
-      // Extract table headings
-      const headerRow = containerDiv.querySelector(
-        'tr[class*="library_modal_stats--headerRow--"]'
-      );
-
-      const headings = Array.from(
-        headerRow.querySelectorAll('div[class^="entity--sortableField--"]')
-      ).map((heading) => heading.textContent.trim());
-
-      // Extract data from each row
-      const data = rows.map((row) => {
-        const avatarColumn = row.querySelector(
-          'div[class*="stats_table--avatarColumn--"]'
+      const tablists = [...document.querySelectorAll('[role="tablist"]')].filter((list) => {
+        const labels = [...list.querySelectorAll('[role="tab"], button')].map((el) =>
+          tabLabel(el).toLowerCase()
         );
-        const componentName = avatarColumn.textContent.trim();
-        const statsColumns = Array.from(
-          row.querySelectorAll('div[class*="stats_table--statsColVal--"]')
-        ).map((column) => column.textContent.trim());
-        return [componentName, ...statsColumns];
+        return labels.includes('analytics') && (labels.includes('overview') || labels.includes('libraries'));
       });
 
-      // Get current date
-      const currentDate = new Date().toISOString().split("T")[0];
-
-      // Get the text from the div with the partial classname
-      let headerTitle;
-
-      if (modalTypeOrg) {
-        console.log("Workspace Modal");
-        // Select the span element that contains the text
-        let element = document.querySelector(
-          "[class^='end_truncated_text--truncatedText--']"
+      for (const list of tablists) {
+        const btn = [...list.querySelectorAll('button[role="tab"], [role="tab"]')].find(
+          (el) => tabLabel(el).toLowerCase() === 'analytics'
         );
-        // Extract the text content
-        let text = element.innerText || element.textContent;
+        if (!btn) continue;
+        btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        btn.focus({ preventScroll: true });
+        btn.click();
+        return { ok: true, changed: true, method: 'main-world' };
+      }
 
-        // Check if the text contains " • Default library for all files"
-        if (text.includes(" • Default library for all files")) {
-          // Remove the unwanted part
-          text = text.replace(" • Default library for all files", "");
-        }
+      return { ok: false, error: 'Analytics tab button not found in page context.' };
+    },
+  });
 
-        // Log or use the cleaned text
-        headerTitle = text.trim();
-      } else {
-        console.log("File Modal");
-        headerTitle = document
-          .querySelector('h2[class*="dialog-common__title__"]')
-          .textContent.trim();
-      } 
+  return results[0]?.result ?? { ok: false, error: 'No result from page script.' };
+}
 
-      // Get the analytics type from the div with the partial classname
-      const analyticsType = document
-        .querySelector('button[class*="dsa_file_view_tabs--assetType--"]')
-        .textContent.trim();
+/** Run a scraper action in Figma's page context (React handlers need MAIN world). */
+async function runScraperActionMainWorld(tabId, action, arg) {
+  if (!tabId) {
+    return { ok: false, error: 'No tab id.' };
+  }
 
-      // Get the date range from the div with the partial classname
-      const headerDateRange = document
-        .querySelector('span[class*="dsa_file_view_tabs--duration--"]')
-        .textContent.trim();
+  // Always inject so extension reload picks up scraper changes without refreshing Figma.
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    files: ['scraper.js'],
+  });
 
-      // Prepend additional content to data
-      const prependedData = [
-        ["Library", headerTitle],
-        ["Type", analyticsType],
-        ["Date", currentDate],
-        ["Date range", headerDateRange],
-        [],
-      ];
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: 'MAIN',
+    args: [action, arg],
+    func: (actionName, actionArg) => {
+      const S = window.FigmaAnalyticsScraper;
+      if (!S) {
+        return { ok: false, error: 'Scraper not available in page context.' };
+      }
+      const dialog = S.findAnalyticsDialog();
+      switch (actionName) {
+        case 'type':
+          return S.setTypeKind(dialog, actionArg);
+        case 'duration':
+          return S.setAnalyticsDuration(dialog, actionArg);
+        case 'variables-subtab':
+          return S.setVariablesSubTab(dialog, actionArg);
+        default:
+          return { ok: false, error: `Unknown action: ${actionName}` };
+      }
+    },
+  });
 
-      // Combine prependedData with existing data
-      const combinedData = [...prependedData, headings, ...data];
+  return results[0]?.result ?? { ok: false, error: 'No result from page script.' };
+}
 
-      // Create CSV content
-      const csvContent = `${combinedData
-        .map((row) =>
-          row.map((value) => `"${value.replace(/"/g, '""')}"`).join(",")
-        )
-        .join("\n")}`;
+const ANALYTICS_TYPE_LABELS = {
+  components: 'Components',
+  styles: 'Styles',
+  variables: 'Variables',
+};
 
-      // Replace spaces and special characters with underscores
-      const cleanedHeaderTitle = headerTitle.replace(/[^a-zA-Z0-9]/g, "_");
-      const cleanedDateRange = headerDateRange.replace(/[^a-zA-Z0-9]/g, "_");
+const ANALYTICS_DURATION_LABELS = {
+  30: '30 days',
+  60: '60 days',
+  90: '90 days',
+  year: 'Year',
+};
 
-      // Generate the filename with today's date and the cleaned header title
-      const fileName = `Figma-Analytics_-_${cleanedHeaderTitle}_-_${analyticsType}_-_${cleanedDateRange}_-_${currentDate}.csv`;
+async function clickAnalyticsTypeMainWorld(tabId, kind) {
+  if (!ANALYTICS_TYPE_LABELS[kind]) {
+    return { ok: false, error: `Invalid analytics type: ${kind}` };
+  }
+  return runScraperActionMainWorld(tabId, 'type', kind);
+}
 
-      // Create a Blob object to download the CSV file
-      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+async function clickAnalyticsDurationMainWorld(tabId, duration) {
+  if (!ANALYTICS_DURATION_LABELS[duration]) {
+    return { ok: false, error: `Invalid analytics duration: ${duration}` };
+  }
+  return runScraperActionMainWorld(tabId, 'duration', duration);
+}
 
-      // Create a temporary link element to initiate the download
-      const link = document.createElement("a");
-      if (link.download !== undefined) {
-        const url = URL.createObjectURL(blob);
-        link.setAttribute("href", url);
-        link.setAttribute("download", fileName);
-        link.style.visibility = "hidden";
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        console.log("📄 Exporting: " + fileName + "");
+async function clickVariablesSubTabMainWorld(tabId, subTab) {
+  if (subTab !== 'variables' && subTab !== 'modes') {
+    return { ok: false, error: 'Invalid variables sub-tab.' };
+  }
+  return runScraperActionMainWorld(tabId, 'variables-subtab', subTab);
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'figma-analytics-panel') return;
+
+  activePanelPort = port;
+  const tabId = port.sender?.tab?.id;
+
+  port.onMessage.addListener(async (message) => {
+    if (message.type === 'PANEL_OPENED') {
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const targetTabId = message.tabId || activeTab?.id;
+      if (targetTabId) {
+        await activateDetector(targetTabId);
+        port.postMessage({ type: 'DETECTOR_ACTIVATED', tabId: targetTabId });
       }
     }
+    if (message.type === 'PANEL_CLOSED') {
+      const targetTabId = message.tabId || tabId;
+      await deactivateDetector(targetTabId);
+    }
+  });
+
+  port.onDisconnect.addListener(async () => {
+    activePanelPort = null;
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (activeTab?.id) await deactivateDetector(activeTab.id);
+  });
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'OPEN_SIDE_PANEL') {
+    const tabId = sender.tab?.id;
+    if (tabId != null && isFigmaUrl(sender.tab?.url)) {
+      chrome.sidePanel.open({ tabId });
+    }
+    sendResponse({ ok: true });
+    return true;
   }
-}
-
-let modalInterval = null;
-
-// Function to start interval when modal appears
-function startModalInterval(modal) {
-  if (modalInterval) return; // already running
-
-  console.log("🔵 Modal opened, starting interval check");
-
-  // First, inject CSS (only once)
-  if (!document.getElementById("extensionStyles")) {
-    const style = document.createElement("style");
-    style.id = "extensionStyles";
-    style.textContent = `
-    .extension-download-analytics {
-      font-weight: 400;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-      height: 24px;
-      line-height: 32px;
-      max-width: 200px;
-      padding: 0 10px;
-      background-color: transparent;
-      border-radius: 6px;
-      -moz-outline-radius: 6px;
-      cursor: default;
-      -webkit-user-select: none;
-      user-select: none;
-      color: var(--color-text);
-      outline: 1px solid var(--color-text);
-      outline-offset: -1px;
-      background-clip: padding-box;
-      box-sizing: border-box;
-      margin-left:16px;
-    }
-    .extension-download-analytics:active:not(:disabled) {
-      background-color: var(--color-bg-pressed);
-    }
-    .extension-download-analytics:focus:not(:disabled) {
-      outline-width: 2px;
-      outline-offset: -2px;
-      background-color: var(--color-bg-pressed);
-      outline-color: var(--color-bg-toolbar-selected);
-    }
-  `;
-    document.head.appendChild(style);
-  }
-
-  modalInterval = setInterval(() => {
-    let targetContainer = null;
-    const modalTypeOrg = document.querySelector(
-      '[class*="org_view_modal--container--"]'
-    )
-      ? true
-      : false;
-
-    if (
-      document.querySelector('[class*="dsa_file_view_overview--fileViewDSA--"]')
-    ) {
-      // ❌ Visible: Overview
-    } else if (
-      modalTypeOrg &&
-      document.querySelector(
-        '[class*="overview_stats_view--componentDescriptionAndImage--"]'
-      )
-    ) {
-      // ✅ Visible: Org Component detail
-      targetContainer = Array.from(
-        document.querySelectorAll(
-          '[data-testid="component-drilldown"] [class*="asset_file_view_header--header--"]'
-        )
-      ).find((el) => el.offsetParent !== null);
-    } else if (
-      document.querySelector('[class*="dsa_file_view_v2--slidingPaneLeft--"]')
-    ) {
-      // ✅ Visible: Component detail
-      targetContainer = modal.querySelector(
-        '[class*="asset_file_view_header--header--"]'
-      );
-    } else if (
-      modalTypeOrg &&
-      document.querySelector(
-        '[class*="dsa_library_view--slidingPaneContainer--"]'
-      )
-    ) {
-      // ✅ Visible: All org components
-      targetContainer = modal.querySelector(
-        '[class*="dsa_file_view_tabs--dropdownContainer--"]'
-      );
-    } else if (
-      document.querySelector(
-        '[class*="dsa_file_view_v2--slidingPaneContainer--"]'
-      )
-    ) {
-      // ✅ Visible: All components
-      targetContainer = modal.querySelector(
-        '[class*="dsa_file_view_tabs--dropdownContainer--"]'
-      );
-    } else {
-      // ❌ Can't determine current tab
-    }
-
-    if (targetContainer) {
-      if (!targetContainer.querySelector("#downloadAnalytics")) {
-        const button = document.createElement("button");
-        button.id = "downloadAnalytics";
-        button.innerText = "Download analytics";
-        button.className = "extension-download-analytics";
-        button.onclick = () => {
-          executeScriptBasedOnModals();
-        };
-        targetContainer.appendChild(button);
+  if (message.type === 'ANALYTICS_STATE_CHANGED') {
+    if (activePanelPort) {
+      try {
+        activePanelPort.postMessage(message);
+      } catch (_) {
+        /* panel closed */
       }
     }
-  }, 1000); // check every half second while modal is open
-}
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (message.type === 'ANALYTICS_VIEW_TRANSITION') {
+    if (activePanelPort) {
+      try {
+        activePanelPort.postMessage(message);
+      } catch (_) {
+        /* panel closed */
+      }
+    }
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (message.type === 'CLICK_ANALYTICS_TAB') {
+    clickAnalyticsTabMainWorld(message.tabId)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+  if (message.type === 'CLICK_ANALYTICS_TYPE') {
+    clickAnalyticsTypeMainWorld(message.tabId, message.kind)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+  if (message.type === 'CLICK_ANALYTICS_DURATION') {
+    clickAnalyticsDurationMainWorld(message.tabId, message.duration)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+  if (message.type === 'CLICK_VARIABLES_SUBTAB') {
+    clickVariablesSubTabMainWorld(message.tabId, message.subTab)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err.message || String(err) }));
+    return true;
+  }
+  return false;
+});
 
-// Function to stop interval when modal disappears
-function stopModalInterval() {
-  if (modalInterval) {
-    clearInterval(modalInterval);
-    modalInterval = null;
-    console.log("🔴 Modal closed, stopping interval");
+function notifyPanelActiveTabChanged() {
+  if (!activePanelPort) return;
+  try {
+    activePanelPort.postMessage({ type: 'ACTIVE_TAB_CHANGED' });
+  } catch (_) {
+    activePanelPort = null;
   }
 }
 
-// Observer to detect modal open/close
-const modalObserver = new MutationObserver(() => {
-  const modal =
-    document.querySelector('[class*="dsa_file_view_modal--container--"]') ||
-    document.querySelector('[class*="org_view_modal--container--"]');
+chrome.tabs.onActivated.addListener(() => {
+  notifyPanelActiveTabChanged();
+});
 
-  if (modal) {
-    startModalInterval(modal);
-  } else {
-    stopModalInterval();
+chrome.tabs.onRemoved.addListener((tabId) => {
+  injectedTabs.delete(tabId);
+});
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const allTabs = await chrome.tabs.query({});
+  for (const tab of allTabs) {
+    if (tab.id && tab.url) {
+      await syncSidePanelForTab(tab.id, tab.url);
+    }
   }
-});
 
-// Start watching the document body
-modalObserver.observe(document.body, {
-  childList: true,
-  subtree: true,
-});
-
-// Receive message from the extension popup to execute the script
-chrome.runtime.onMessage.addListener(function (request, sender, sendResponse) {
-  if (request === "executeScript") {
-    executeScriptBasedOnModals();
-  }
-});
-
-chrome.runtime.onInstalled.addListener((details) => {
-  if (details.reason === "install" || details.reason === "update") {
-    chrome.tabs.create({
-      url: "page.html",
-    });
+  const tabs = await chrome.tabs.query({ url: ['https://*.figma.com/*', 'https://figma.com/*'] });
+  for (const tab of tabs) {
+    if (!tab.id) continue;
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          window.__figmaAnalyticsLauncherStop?.();
+        },
+      });
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ['scraper.js', 'content/launcher.js'],
+      });
+    } catch (_) {
+      /* tab may not permit injection */
+    }
   }
 });
